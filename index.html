@@ -1,0 +1,685 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>2D Boilerplate — Edge‑Jump, Wall‑Slide/Jump, Fireball, Minimap, SFX+Music</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  :root { color-scheme: dark; }
+  html, body { height: 100%; margin: 0; background: #0b0f14; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #e6f0ff; }
+  #wrap { position: fixed; inset: 0; display: grid; grid-template-rows: 1fr; }
+  canvas { width: 100%; height: 100%; display: block; background:
+    radial-gradient(1200px 800px at 50% 40%, #0e1622 0%, #0b0f14 55%, #070a0f 100%); }
+
+  /* HUD */
+  .hud {
+    position: absolute; left: 12px; top: 12px; z-index: 5;
+    background: rgba(0,0,0,.35); padding: 8px 10px; border-radius: 10px; font-size: 12px; backdrop-filter: blur(2px);
+  }
+  .hud b { font-weight: 700; }
+  .hud .row { display: flex; gap: 8px; align-items: center; margin: 2px 0; }
+
+  /* Pause / Start Menu */
+  .menuMask {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(0,0,0,.55); backdrop-filter: blur(2px); z-index: 10;
+  }
+  .menu {
+    background: rgba(8,12,18,.92); border: 1px solid #1b2a46; border-radius: 14px; padding: 16px; width: min(420px, 92vw);
+  }
+  .menu h2 { margin: 0 0 10px 0; font-size: 16px; }
+  .menu .item { display: flex; align-items: center; justify-content: space-between; margin: 8px 0; }
+  .btn { background: #1f3b8f; border: 0; color: #fff; padding: 6px 10px; border-radius: 8px; cursor: pointer; }
+  .btn.sec { background: #2a394f; }
+  .hint { margin-top: 8px; font-size: 12px; opacity: .8; }
+
+  /* Toast / debug */
+  .toast {
+    position: absolute; left: 50%; transform: translateX(-50%); top: 10px; z-index: 8;
+    background: rgba(0,0,0,.45); padding: 6px 10px; border-radius: 10px; font-size: 12px; display: none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" aria-label="2D game canvas"></canvas>
+
+  <!-- HUD -->
+  <div class="hud" id="hud">
+    <div class="row"><b>Speed</b> <span id="spd">0, 0</span> · <b>OnGround</b> <span id="ong">false</span> · <b>Sliding</b> <span id="slide">false</span></div>
+    <div class="row"><b>Touch count</b> — L:<span id="cL">0</span> R:<span id="cR">0</span> T:<span id="cT">0</span> B:<span id="cB">0</span></div>
+    <div class="row"><b>Input</b> — H:<span id="inH">0</span> V:<span id="inV">0</span> Run:<span id="inRun">0</span> Jump:<span id="inJ">0</span> Atk:<span id="inA">0</span></div>
+  </div>
+
+  <!-- Start / Pause menu -->
+  <div class="menuMask" id="menuMask">
+    <div class="menu">
+      <h2 id="menuTitle">Paused</h2>
+      <div class="item"><span>Sound Effects</span><button class="btn sec" id="btnSfx">On</button></div>
+      <div class="item"><span>Music</span><button class="btn sec" id="btnMusic">On</button></div>
+      <div class="item"><span>Status</span><span id="menuStatus" style="opacity:.85">Game is paused</span></div>
+      <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:10px">
+        <button class="btn" id="btnResume">Resume</button>
+      </div>
+      <div class="hint">Esc / Start to toggle pause · While paused, press <b>S</b> to toggle SFX, <b>M</b> to toggle Music.</div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+</div>
+
+<script>
+/* =========================
+   Canvas + DPI
+========================= */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d', { alpha: false });
+let DPR = Math.min(window.devicePixelRatio || 1, 2);
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(innerWidth * DPR);
+  canvas.height = Math.floor(innerHeight * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0); // draw in CSS pixels
+}
+addEventListener('resize', resize);
+
+/* =========================
+   Helpers & UI
+========================= */
+const clamp = (v,a,b)=>v<a?a:(v>b?b:v);
+const sign = (v)=> (v>0)-(v<0);
+const lerp = (a,b,t)=>a+(b-a)*t;
+const UI = {
+  spd: document.getElementById('spd'),
+  ong: document.getElementById('ong'),
+  slide: document.getElementById('slide'),
+  cL: document.getElementById('cL'), cR: document.getElementById('cR'),
+  cT: document.getElementById('cT'), cB: document.getElementById('cB'),
+  inH: document.getElementById('inH'), inV: document.getElementById('inV'),
+  inRun: document.getElementById('inRun'), inJ: document.getElementById('inJ'), inA: document.getElementById('inA'),
+  toast: document.getElementById('toast'),
+  menuMask: document.getElementById('menuMask'),
+  menuTitle: document.getElementById('menuTitle'),
+  menuStatus: document.getElementById('menuStatus'),
+  btnResume: document.getElementById('btnResume'),
+  btnSfx: document.getElementById('btnSfx'),
+  btnMusic: document.getElementById('btnMusic'),
+};
+function toast(msg, ms=1100){
+  UI.toast.textContent = msg; UI.toast.style.display = 'block';
+  clearTimeout(toast._t); toast._t = setTimeout(()=>UI.toast.style.display='none', ms);
+}
+let paused = true;  // start on a start screen
+function setPaused(p, reason){
+  paused = p;
+  UI.menuMask.style.display = p ? 'flex' : 'none';
+  UI.menuTitle.textContent = p ? 'Paused' : 'Running';
+  UI.menuStatus.textContent = p ? 'Game is paused' : 'Game is running';
+}
+
+/* =========================
+   Audio (SFX & Music)
+   (Approach adapted from prior project)  — see note below.  :contentReference[oaicite:1]{index=1}
+========================= */
+const Settings = { sfx: true, music: true };
+let AudioReady = false;
+const AUD = {
+  ctx: null,
+  init(){
+    if(this.ctx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    try { this.ctx = new AC(); AudioReady = true; } catch(e) { console.warn('AudioContext blocked', e); }
+  },
+  ok(){ return Settings.sfx && !!this.ctx; },
+  now(){ return this.ctx ? this.ctx.currentTime : 0; },
+  beep({freq=880, dur=0.05, type='sine', gain=0.03}={}){
+    if(!this.ok()) return;
+    const t = this.now();
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(Math.max(0.0001,gain), t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t+dur);
+    o.connect(g).connect(this.ctx.destination);
+    o.start(t); o.stop(t+dur);
+  },
+  thud(){
+    if(!this.ok()) return;
+    const t = this.now();
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type='square'; o.frequency.setValueAtTime(120, t);
+    o.frequency.exponentialRampToValueAtTime(60, t+0.1);
+    g.gain.setValueAtTime(0.08, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t+0.15);
+    o.connect(g).connect(this.ctx.destination);
+    o.start(t); o.stop(t+0.16);
+  }
+};
+const MUSIC = {
+  ctx:null, master:null, nodes:[], playing:false,
+  init(){
+    if(this.ctx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    try { this.ctx = new AC(); this.master = this.ctx.createGain(); this.master.gain.value=0.0001; this.master.connect(this.ctx.destination); }
+    catch(e){ console.warn('Music AC blocked', e); }
+  },
+  start(){
+    if(!Settings.music || this.playing || !this.ctx) return;
+    const t = this.ctx.currentTime;
+    // soft pad + bass
+    const pad = this.ctx.createOscillator(); pad.type='sawtooth';
+    const gPad = this.ctx.createGain(); gPad.gain.value=0.0; pad.connect(gPad).connect(this.master);
+    const bass = this.ctx.createOscillator(); bass.type='triangle';
+    const gBass = this.ctx.createGain(); gBass.gain.value=0.0; bass.connect(gBass).connect(this.master);
+    pad.frequency.setValueAtTime(220,t); bass.frequency.setValueAtTime(110,t);
+    pad.start(t); bass.start(t);
+    const safe = v => Math.max(0.0001, Number.isFinite(v)?v:0.0001);
+    for(let i=0;i<16;i++){
+      const tt=t+i*3.2;
+      gPad.gain.linearRampToValueAtTime(safe(0.08+0.02*Math.sin(i)), tt+1.6);
+      gPad.gain.linearRampToValueAtTime(safe(0.02), tt+3.1);
+      gBass.gain.linearRampToValueAtTime(safe(0.06+0.015*Math.cos(i)), tt+1.4);
+      gBass.gain.linearRampToValueAtTime(safe(0.015), tt+3.1);
+    }
+    this.nodes=[pad,gPad,bass,gBass];
+    this.master.gain.linearRampToValueAtTime(0.18, t+0.8);
+    this.playing = true;
+  },
+  stop(){
+    if(!this.ctx || !this.playing) return;
+    const t=this.ctx.currentTime;
+    this.master.gain.cancelScheduledValues(t);
+    this.master.gain.linearRampToValueAtTime(0.0001, t+0.3);
+    this.playing=false;
+  }
+};
+function ensureAudio(){
+  if(!AudioReady){ AUD.init(); MUSIC.init(); }
+  if(Settings.music) MUSIC.start();
+}
+
+/* =========================
+   Input (Keyboard + Gamepad)
+========================= */
+const keys = Object.create(null);
+addEventListener('keydown', (e)=>{
+  keys[e.code] = true;
+  if(e.code==='Escape'){ togglePause(); }
+  if(paused && (e.code==='Enter' || e.code==='Space')) { ensureAudio(); setPaused(false); }
+  if(paused && e.code==='KeyS'){ Settings.sfx=!Settings.sfx; UI.btnSfx.textContent=Settings.sfx?'On':'Off'; toast('SFX '+(Settings.sfx?'On':'Off')); }
+  if(paused && e.code==='KeyM'){ Settings.music=!Settings.music; UI.btnMusic.textContent=Settings.music?'On':'Off'; Settings.music?MUSIC.start():MUSIC.stop(); toast('Music '+(Settings.music?'On':'Off')); }
+  ensureAudio();
+});
+addEventListener('keyup', (e)=>{ keys[e.code] = false; });
+
+/* Gamepad polling with A=attack, B=jump, LB/X=run */
+let padIndex = null;
+window.addEventListener('gamepadconnected', (e)=>{ padIndex = e.gamepad.index; toast('Gamepad connected'); });
+window.addEventListener('gamepaddisconnected', ()=>{ padIndex = null; toast('Gamepad disconnected'); });
+
+const PAD = {
+  axes:[0,0,0,0], btn:[], prevBtn:[],
+  poll(){
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    const p = pads[padIndex ?? 0]; if(!p) return;
+
+    // Axes
+    this.prevBtn = this.btn;
+    this.btn = p.buttons.map(b=>!!b.pressed);
+    this.axes[0] = p.axes[0] || 0; // LS X (left/right)
+    this.axes[1] = p.axes[1] || 0; // LS Y (up/down)
+
+    // Start toggles pause
+    if(this.btn[9] && !this.prevBtn[9]) togglePause();
+
+    // Wake audio on any press
+    if(this.btn.some(Boolean)) ensureAudio();
+  },
+  // remapped
+  jumpPressed(){ return this.btn[1] && !this.prevBtn[1]; },    // B
+  attackPressed(){ return this.btn[0] && !this.prevBtn[0]; },  // A
+  runHeld(){ return this.btn[4] || this.btn[2]; },             // LB or X
+  crouchHeld(){ const p=this; return (Math.abs(p.axes[1])>0.5 && p.axes[1] > 0) || p.btn[13]; } // LS down or D-pad down
+};
+function togglePause(){ setPaused(!paused); }
+
+/* =========================
+   World & Physics
+========================= */
+const world = {
+  margin: 64,
+  gravity: 2400,
+  maxFall: 1400,
+  groundFriction: 2500,
+  airFriction: 200,
+};
+
+const player = {
+  x: 200, y: 200,
+  w: 32, h: 32,
+  vx: 0, vy: 0,
+  facing: 1,
+  onGround: false,
+  wantCrouch: false,
+  crouch: false,
+  running: false,
+  // Movement
+  moveAccGround: 4000,
+  moveAccAir: 2200,
+  maxSpeed: 360,
+  runMult: 1.5,
+  // Jump
+  jumpV: 800,
+  coyoteT: 0,         // time allowed to still jump after leaving ground
+  jumpBufferT: 0,     // time to buffer a jump press just before landing
+  // Wall
+  wallSlideMax: 320,
+  lastWallDir: 0,
+  wallJumpLockT: 0,
+};
+
+// Contacts & counters
+const contacts = { left:false, right:false, top:false, bottom:false };
+const prevContacts = { left:false, right:false, top:false, bottom:false };
+const contactCount = { left:0, right:0, top:0, bottom:0 };
+
+// Input state (frame aggregated)
+const input = { horizontal:0, vertical:0, run:false, crouch:false, jumpPressed:false, attackPressed:false };
+
+// keyboard edge tracking
+const KB = { jumpHeld:false, prevJump:false, attackHeld:false, prevAttack:false };
+
+function readInput() {
+  // Keyboard
+  const h = (keys['ArrowRight']||keys['KeyD'] ? 1 : 0) + (keys['ArrowLeft']||keys['KeyA'] ? -1 : 0);
+  const v = (keys['ArrowDown']||keys['KeyS'] ? 1 : 0) + (keys['ArrowUp']||keys['KeyW'] ? -1 : 0);
+  const run = !!(keys['ShiftLeft']||keys['ShiftRight']);
+
+  KB.jumpHeld = !!keys['Space'] || !!keys['KeyW'] || !!keys['ArrowUp'];
+  KB.attackHeld = !!keys['KeyJ'];
+
+  const kbJumpEdge = KB.jumpHeld && !KB.prevJump;
+  const kbAttackEdge = KB.attackHeld && !KB.prevAttack;
+
+  // Gamepad
+  if(padIndex!==null) PAD.poll();
+
+  const padH = padIndex!==null ? (Math.abs(PAD.axes[0])>0.15 ? PAD.axes[0] : 0) : 0;
+  const padV = padIndex!==null ? (Math.abs(PAD.axes[1])>0.15 ? PAD.axes[1] : 0) : 0;
+
+  // Combine analog & digital
+  input.horizontal = (h!==0 ? h : padH);
+  input.vertical   = (v!==0 ? v : padV);
+  input.run        = run || (padIndex!==null && PAD.runHeld());
+  input.crouch     = (!!(keys['KeyS']||keys['ArrowDown'])) || (padIndex!==null && PAD.crouchHeld());
+  input.jumpPressed   = kbJumpEdge || (padIndex!==null && PAD.jumpPressed());
+  input.attackPressed = kbAttackEdge || (padIndex!==null && PAD.attackPressed());
+
+  KB.prevJump = KB.jumpHeld;
+  KB.prevAttack = KB.attackHeld;
+}
+
+function roomRect(){
+  const m = world.margin;
+  return { x:m, y:m, w: innerWidth - 2*m, h: innerHeight - 2*m };
+}
+
+function physics(dt){
+  // Reset contacts for this step
+  contacts.left=contacts.right=contacts.top=contacts.bottom=false;
+
+  // Update crouch target (only on ground)
+  player.wantCrouch = input.crouch && player.onGround;
+  const targetCrouch = !!player.wantCrouch;
+  if(targetCrouch !== player.crouch){
+    // Keep feet anchored when changing height
+    const oldH = player.h;
+    player.crouch = targetCrouch;
+    player.h = player.crouch ? 16 : 32;  // half size when crouched
+    player.y += (oldH - player.h)/2;
+  }
+
+  // Buffer jump press & coyote time
+  if(input.jumpPressed) player.jumpBufferT = 0.12;
+  if(player.onGround) player.coyoteT = 0.10; else player.coyoteT = Math.max(0, player.coyoteT - dt);
+
+  // Movement forces
+  const runMult = input.run ? player.runMult : 1;
+  const acc = player.onGround ? player.moveAccGround : player.moveAccAir;
+  player.vx += (acc * input.horizontal * runMult) * dt;
+
+  // Friction / damping
+  if(player.onGround && Math.abs(input.horizontal) < 0.01) {
+    const fr = world.groundFriction * dt * (player.crouch ? 1.4 : 1.0);
+    if(Math.abs(player.vx) <= fr) player.vx = 0;
+    else player.vx -= fr * sign(player.vx);
+  } else {
+    player.vx -= world.airFriction * dt * sign(player.vx);
+  }
+
+  // Max horizontal speed
+  const maxSpd = player.maxSpeed * runMult * (player.crouch ? 0.6 : 1);
+  player.vx = clamp(player.vx, -maxSpd, maxSpd);
+
+  // Gravity
+  player.vy += world.gravity * dt;
+
+  // Integrate
+  const room = roomRect();
+  const halfW = player.w/2, halfH = player.h/2;
+
+  // Clamp vertical speed
+  player.vy = Math.max(-2000, Math.min(player.vy, world.maxFall));
+
+  player.x += player.vx * dt;
+  player.y += player.vy * dt;
+
+  // Collision with room bounds — X axis
+  let landedThisFrame = false;
+
+  if(player.x - halfW < room.x){
+    player.x = room.x + halfW;
+    if(player.vx < 0) player.vx = 0;
+    contacts.left = true;
+  } else if(player.x + halfW > room.x + room.w){
+    player.x = room.x + room.w - halfW;
+    if(player.vx > 0) player.vx = 0;
+    contacts.right = true;
+  }
+
+  // Y axis
+  if(player.y - halfH < room.y){
+    player.y = room.y + halfH;
+    if(player.vy < 0) player.vy = 0;
+    contacts.top = true;
+  } else if(player.y + halfH > room.y + room.h){
+    player.y = room.y + room.h - halfH;
+    if(player.vy > 0) { player.vy = 0; landedThisFrame = !player.onGround; }
+    contacts.bottom = true;
+  }
+
+  // onGround from bottom contact
+  player.onGround = contacts.bottom;
+
+  // Wall slide (apply AFTER collisions so contacts are valid)
+  const pressingLeft = input.horizontal < -0.3;
+  const pressingRight = input.horizontal > 0.3;
+  const canSlideLeft = !player.onGround && contacts.left && pressingLeft;
+  const canSlideRight = !player.onGround && contacts.right && pressingRight;
+  const sliding = (canSlideLeft || canSlideRight);
+  if(sliding) {
+    player.vy = Math.min(player.vy, player.wallSlideMax);
+    player.lastWallDir = canSlideLeft ? -1 : +1;
+  }
+
+  // Jump resolve (consume buffered press if allowed)
+  if(player.jumpBufferT > 0){
+    // Ground or coyote
+    if(player.onGround || player.coyoteT > 0){
+      player.vy = -player.jumpV * (player.crouch ? 0.8 : 1);
+      player.jumpBufferT = 0; player.coyoteT = 0;
+      AUD.beep({freq:880, dur:0.06, type:'sine', gain:0.05});
+    }
+    // Or wall jump
+    else if(sliding || ((contacts.left||contacts.right) && player.wallJumpLockT<=0)) {
+      const dir = (contacts.left ? +1 : (contacts.right ? -1 : -player.lastWallDir||-1));
+      player.vy = -player.jumpV * 0.95;
+      player.vx = 0;
+      player.vx += dir * (maxSpd * 1.15);
+      player.wallJumpLockT = 0.12;
+      player.jumpBufferT = 0;
+      AUD.beep({freq:1200, dur:0.06, type:'triangle', gain:0.05});
+    }
+  }
+
+  // Contact counters (edge-triggered)
+  if(contacts.left && !prevContacts.left)  contactCount.left++;
+  if(contacts.right && !prevContacts.right) contactCount.right++;
+  if(contacts.top && !prevContacts.top)    contactCount.top++;
+  if(contacts.bottom && !prevContacts.bottom) contactCount.bottom++;
+  prevContacts.left = contacts.left;
+  prevContacts.right = contacts.right;
+  prevContacts.top = contacts.top;
+  prevContacts.bottom = contacts.bottom;
+
+  if(landedThisFrame){ AUD.thud(); }
+
+  // Post-jump lock timer
+  if(player.wallJumpLockT > 0) player.wallJumpLockT -= dt;
+
+  // Facing for debug
+  if(Math.abs(player.vx)>2) player.facing = player.vx>0?+1:-1;
+}
+
+/* =========================
+   Fireballs / Attack
+========================= */
+const FIREBALLS = [];
+let attackCD = 0;
+
+function spawnFireball(){
+  const dir = player.facing>=0 ? 1 : -1;
+  const speed = 700 * (input.run ? 1.15 : 1.0);
+  FIREBALLS.push({
+    x: player.x + dir*(player.w/2 + 8),
+    y: player.y - 6,
+    vx: dir * speed,
+    vy: player.onGround ? -160 : -100,
+    r: 6,
+    life: 1.6,
+    bounces: 0
+  });
+  AUD.beep({freq:1000, dur:0.05, type:'square', gain:0.045});
+}
+
+function updateFireballs(dt){
+  attackCD = Math.max(0, attackCD - dt);
+  if(input.attackPressed && attackCD<=0){
+    spawnFireball();
+    attackCD = 0.18; // small cooldown
+  }
+  const room = roomRect();
+  for(let i=FIREBALLS.length-1;i>=0;i--){
+    const f = FIREBALLS[i];
+    f.life -= dt;
+    // gentle arc (half gravity)
+    f.vy += world.gravity * 0.5 * dt;
+    f.x += f.vx * dt; f.y += f.vy * dt;
+
+    // collide with room (bounce a bit, then expire)
+    let hit = false;
+    if(f.x - f.r < room.x){ f.x=room.x+f.r; f.vx*=-0.45; f.bounces++; hit=true; }
+    if(f.x + f.r > room.x+room.w){ f.x=room.x+room.w-f.r; f.vx*=-0.45; f.bounces++; hit=true; }
+    if(f.y - f.r < room.y){ f.y=room.y+f.r; f.vy*=-0.45; f.bounces++; hit=true; }
+    if(f.y + f.r > room.y+room.h){ f.y=room.y+room.h-f.r; f.vy*=-0.45; f.bounces++; hit=true; }
+    if(hit){ /*tiny sparkle SFX could go here*/ }
+
+    if(f.life<=0 || f.bounces>2 || (Math.abs(f.vx)<20 && Math.abs(f.vy)<20)){
+      FIREBALLS.splice(i,1);
+    }
+  }
+}
+
+/* =========================
+   Rendering
+========================= */
+function draw(){
+  const w = innerWidth, h = innerHeight;
+  const room = roomRect();
+
+  // Clear
+  ctx.clearRect(0,0,w,h);
+
+  // Room
+  ctx.save();
+  ctx.strokeStyle = '#284a7d';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(room.x+.5, room.y+.5, room.w, room.h);
+
+  // Tick marks for spatial feel
+  ctx.globalAlpha = 0.2;
+  ctx.lineWidth = 1;
+  for(let i=room.x+40; i<room.x+room.w; i+=40){
+    ctx.beginPath(); ctx.moveTo(i, room.y); ctx.lineTo(i, room.y+6); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(i, room.y+room.h); ctx.lineTo(i, room.y+room.h-6); ctx.stroke();
+  }
+  for(let j=room.y+40; j<room.y+room.h; j+=40){
+    ctx.beginPath(); ctx.moveTo(room.x, j); ctx.lineTo(room.x+6, j); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(room.x+room.w, j); ctx.lineTo(room.x+room.w-6, j); ctx.stroke();
+  }
+  ctx.restore();
+
+  // Shadow
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.12)';
+  const shadowScale = clamp(1 - (Math.abs((room.y+room.h) - (player.y+player.h/2)) / room.h), 0.2, 1);
+  ctx.beginPath();
+  ctx.ellipse(player.x, room.y+room.h+4, 24*shadowScale, 6*shadowScale, 0, 0, Math.PI*2);
+  ctx.fill();
+  ctx.restore();
+
+  // Player
+  const px = Math.round(player.x - player.w/2) + .5;
+  const py = Math.round(player.y - player.h/2) + .5;
+  const pw = Math.round(player.w);
+  const ph = Math.round(player.h);
+
+  ctx.save();
+  ctx.fillStyle = player.onGround ? '#8ecbff' : (contacts.left||contacts.right ? '#ffd36a' : '#a6e3a1');
+  ctx.strokeStyle = '#0b1724';
+  ctx.lineWidth = 2;
+  ctx.fillRect(px, py, pw, ph);
+  ctx.strokeRect(px, py, pw, ph);
+  // Eyes cue
+  ctx.fillStyle = '#0b1724';
+  const eyeY = py + 6;
+  const eyeX = px + (player.facing>0 ? pw-10 : 6);
+  ctx.fillRect(eyeX, eyeY, 4, 4);
+  ctx.restore();
+
+  // Fireballs
+  ctx.save();
+  ctx.fillStyle = '#ffb86b';
+  ctx.strokeStyle = '#0b1724';
+  ctx.lineWidth = 2;
+  for(const f of FIREBALLS){
+    ctx.beginPath(); ctx.arc(f.x, f.y, f.r, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+  }
+  ctx.restore();
+
+  // Soft help overlay
+  ctx.save();
+  ctx.globalAlpha = 0.14;
+  ctx.fillStyle = '#cfe6ff';
+  ctx.font = '12px system-ui';
+  ctx.fillText('Move: A/D or ←/→ · Run: Shift/LB/X · Crouch: S/↓ · Jump: Space/W/↑ or B · Attack: J or A · Pause: Esc/Start', room.x+8, room.y+room.h-10);
+  ctx.restore();
+
+  // Minimap (top-right)
+  drawMinimap();
+}
+
+function drawMinimap(){
+  const room = roomRect();
+  const w = 140, h = 90, pad = 10;
+  const x = innerWidth - w - pad;
+  const y = pad;
+
+  // frame
+  ctx.save();
+  ctx.globalAlpha = 0.9;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.fillRect(x-6, y-6, w+12, h+12);
+  ctx.strokeStyle = '#2f507f';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x, y, w, h);
+
+  // player dot
+  const sx = (player.x - room.x)/room.w;
+  const sy = (player.y - room.y)/room.h;
+  const px = x + clamp(sx,0,1)*w;
+  const py = y + clamp(sy,0,1)*h;
+
+  ctx.fillStyle = '#a6e3a1';
+  ctx.beginPath(); ctx.arc(px, py, 3, 0, Math.PI*2); ctx.fill();
+
+  // velocity line
+  ctx.strokeStyle = '#93c5fd';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(px, py);
+  ctx.lineTo(px + clamp(player.vx/8,-16,16), py + clamp(player.vy/8,-16,16));
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+/* =========================
+   UI Wiring
+========================= */
+UI.btnResume.addEventListener('click', ()=> setPaused(false));
+UI.btnSfx.addEventListener('click', ()=>{ Settings.sfx=!Settings.sfx; UI.btnSfx.textContent=Settings.sfx?'On':'Off'; toast('SFX '+(Settings.sfx?'On':'Off')); ensureAudio(); });
+UI.btnMusic.addEventListener('click', ()=>{ Settings.music=!Settings.music; UI.btnMusic.textContent=Settings.music?'On':'Off'; Settings.music?MUSIC.start():MUSIC.stop(); toast('Music '+(Settings.music?'On':'Off')); ensureAudio(); });
+
+// Click anywhere to start (helpful for mobile/desktop autoplay)
+addEventListener('pointerdown', ()=>{
+  if(paused){ ensureAudio(); setPaused(false); }
+}, { once:false });
+
+/* =========================
+   Main Loop
+========================= */
+let last = 0;
+function loop(ts){
+  requestAnimationFrame(loop);
+  if(!last) last = ts;
+  const dt = Math.min(0.033, (ts - last)/1000);
+  last = ts;
+
+  if(!paused){
+    readInput();
+    physics(dt);
+    updateFireballs(dt);
+    // HUD
+    UI.spd.textContent = `${player.vx.toFixed(0)}, ${player.vy.toFixed(0)}`;
+    UI.ong.textContent = player.onGround ? 'true' : 'false';
+    const slidingNow = (!player.onGround && (contacts.left||contacts.right) && ((contacts.left && input.horizontal<-0.3) || (contacts.right && input.horizontal>0.3)));
+    UI.slide.textContent = slidingNow ? 'true':'false';
+    UI.cL.textContent = contactCount.left;
+    UI.cR.textContent = contactCount.right;
+    UI.cT.textContent = contactCount.top;
+    UI.cB.textContent = contactCount.bottom;
+    UI.inH.textContent = input.horizontal.toFixed(2);
+    UI.inV.textContent = input.vertical.toFixed(2);
+    UI.inRun.textContent = input.run ? '1' : '0';
+    UI.inJ.textContent = input.jumpPressed ? '1' : '0';
+    UI.inA.textContent = input.attackPressed ? '1' : '0';
+  }
+
+  draw();
+}
+
+/* =========================
+   Boot
+========================= */
+function resetPlayer(){
+  const room = roomRect();
+  player.x = room.x + room.w/2;
+  player.y = room.y + room.h - 100;
+  player.vx = player.vy = 0;
+  player.onGround = false;
+  player.coyoteT = 0;
+  player.jumpBufferT = 0;
+}
+
+resize();
+resetPlayer();
+setPaused(true, 'start');
+UI.btnSfx.textContent = Settings.sfx?'On':'Off';
+UI.btnMusic.textContent = Settings.music?'On':'Off';
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
+
